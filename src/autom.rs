@@ -230,6 +230,195 @@ thread_local! {
     static AUTOM_GROUP: RefCell<Vec<Vec<c_int>>> = const { RefCell::new(Vec::new()) };
 }
 
+/// A generating set of a graph's automorphism group
+///
+/// Each element `perm` of the contained vector corresponds to an
+/// automorphism, i.e. a permutation of vertices. Applying the
+/// permutation corresponds to replacing each node index `n` in a
+/// graph `g` by `g.from_index(perm[g.to_index(n)])`
+///
+/// The automorphism group is the closure of these permutations under
+/// composition, see [`AutomGroup`]. The identity is not among them, so
+/// a graph without non-trivial automorphisms has an empty generating
+/// set.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub struct AutomGenerators(pub Vec<Vec<usize>>);
+
+impl Deref for AutomGenerators {
+    type Target = Vec<Vec<usize>>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl DerefMut for AutomGenerators {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+/// Determine a generating set of a graph's automorphism group
+pub trait TryIntoAutomGenerators {
+    type Error;
+
+    fn try_into_autom_generators(self) -> Result<AutomGenerators, Self::Error>;
+}
+
+/// Determine a generating set of a graph's automorphism group using
+/// sparse nauty
+pub trait TryIntoAutomGeneratorsNautySparse {
+    type Error;
+
+    fn try_into_autom_generators_nauty_sparse(
+        self,
+    ) -> Result<AutomGenerators, Self::Error>;
+}
+
+/// Determine a generating set of a graph's automorphism group using
+/// dense nauty
+pub trait TryIntoAutomGeneratorsNautyDense {
+    type Error;
+
+    fn try_into_autom_generators_nauty_dense(
+        self,
+    ) -> Result<AutomGenerators, Self::Error>;
+}
+
+impl<N, E, Ty, Ix> TryIntoAutomGenerators for Graph<N, E, Ty, Ix>
+where
+    N: Ord,
+    E: Hash + Ord,
+    Ty: EdgeType,
+    Ix: IndexType,
+{
+    type Error = NautyError;
+
+    fn try_into_autom_generators(self) -> Result<AutomGenerators, Self::Error> {
+        self.try_into_autom_generators_nauty_dense()
+    }
+}
+
+impl<N, E, Ty, Ix> TryIntoAutomGeneratorsNautySparse for Graph<N, E, Ty, Ix>
+where
+    N: Ord,
+    E: Hash + Ord,
+    Ty: EdgeType,
+    Ix: IndexType,
+{
+    type Error = Infallible;
+
+    fn try_into_autom_generators_nauty_sparse(
+        self,
+    ) -> Result<AutomGenerators, Self::Error> {
+        let mut options = optionblk::default_sparse();
+        options.getcanon = FALSE;
+        options.defaultptn = FALSE;
+        options.digraph = if self.is_directed() { TRUE } else { FALSE };
+        options.userautomproc = Some(store_generator);
+        let mut stats = statsblk::default();
+        let mut g = RawGraphData::from(self);
+        // remember how the vertex labels were changed so we can undo it
+        // when converting back to a petgraph
+        let relabel = std::mem::take(&mut g.relabel);
+        let mut sg = SparseGraph::from(g);
+        let mut orbits = vec![0; sg.g.v.len()];
+        // nauty can abort mid-search on a kill request, after the
+        // callback has already stored generators, so start from empty
+        AUTOM_GENERATORS.with(|g| g.borrow_mut().clear());
+        unsafe {
+            sparsenauty(
+                &mut (&mut sg.g).into(),
+                sg.nodes.lab.as_mut_ptr(),
+                sg.nodes.ptn.as_mut_ptr(),
+                orbits.as_mut_ptr(),
+                &mut options,
+                &mut stats,
+                std::ptr::null_mut(),
+            );
+        }
+        debug_assert_eq!(stats.errstatus, 0);
+        let res = AUTOM_GENERATORS.with(|g| g.take());
+        let res = undo_vertex_relabelling(res, &relabel);
+        Ok(AutomGenerators(res))
+    }
+}
+
+impl<N, E, Ty, Ix> TryIntoAutomGeneratorsNautyDense for Graph<N, E, Ty, Ix>
+where
+    N: Ord,
+    E: Hash + Ord,
+    Ty: EdgeType,
+    Ix: IndexType,
+{
+    type Error = NautyError;
+
+    fn try_into_autom_generators_nauty_dense(
+        self,
+    ) -> Result<AutomGenerators, Self::Error> {
+        use NautyError::*;
+
+        let mut options = optionblk {
+            getcanon: FALSE,
+            defaultptn: FALSE,
+            digraph: if self.is_directed() { TRUE } else { FALSE },
+            userautomproc: Some(store_generator),
+            ..Default::default()
+        };
+        let mut stats = statsblk::default();
+        let mut g = RawGraphData::from(self);
+        // remember how the vertex labels were changed so we can undo it
+        // when converting back to a petgraph
+        let relabel = std::mem::take(&mut g.relabel);
+        let mut dg = DenseGraph::from(g);
+        let mut orbits = vec![0; dg.n];
+        // nauty can abort mid-search on a kill request, after the
+        // callback has already stored generators, so start from empty
+        AUTOM_GENERATORS.with(|g| g.borrow_mut().clear());
+        unsafe {
+            densenauty(
+                dg.g.as_mut_ptr(),
+                dg.nodes.lab.as_mut_ptr(),
+                dg.nodes.ptn.as_mut_ptr(),
+                orbits.as_mut_ptr(),
+                &mut options,
+                &mut stats,
+                dg.m as c_int,
+                dg.n as c_int,
+                std::ptr::null_mut(),
+            );
+        }
+        match stats.errstatus {
+            0 => {
+                let res = AUTOM_GENERATORS.with(|g| g.take());
+                let res = undo_vertex_relabelling(res, &relabel);
+                Ok(AutomGenerators(res))
+            }
+            MTOOBIG => Err(MTooBig),
+            NTOOBIG => Err(NTooBig),
+            _ => unreachable!(),
+        }
+    }
+}
+
+// Same global-variable workaround as `store_perm`, but with the
+// signature nauty requires for `userautomproc`.
+extern "C" fn store_generator(
+    _count: c_int,
+    perm: *mut c_int,
+    _orbits: *mut c_int,
+    _numorbits: c_int,
+    _stabvertex: c_int,
+    n: c_int,
+) {
+    let perm = unsafe { slice::from_raw_parts(perm, n as usize) };
+    AUTOM_GENERATORS.with(|g| g.borrow_mut().push(perm.to_vec()));
+}
+
+thread_local! {
+    static AUTOM_GENERATORS: RefCell<Vec<Vec<c_int>>> = const { RefCell::new(Vec::new()) };
+}
+
 #[deprecated(note = "use `TryIntoAutomStats` instead")]
 pub trait TryIntoAutom {
     type Error;
@@ -455,7 +644,12 @@ mod tests {
 
     use super::*;
     use log::debug;
-    use petgraph::{Directed, Undirected, graph::DiGraph, visit::EdgeRef};
+    use petgraph::{
+        Directed, Undirected,
+        graph::{DiGraph, UnGraph},
+        visit::EdgeRef,
+    };
+    use std::collections::BTreeSet;
     use testing::GraphIter;
 
     fn log_init() {
@@ -693,5 +887,256 @@ mod tests {
             );
         }
         res
+    }
+
+    #[test]
+    fn simple_generators() {
+        log_init();
+
+        use petgraph::visit::NodeIndexable;
+        let g = DiGraph::<u8, ()>::from_edges([(0, 1)]);
+        let gens = g.clone().try_into_autom_generators().unwrap();
+        assert!(gens.0.is_empty());
+        let g = g.into_edge_type::<Undirected>();
+        let gens = g.clone().try_into_autom_generators().unwrap();
+        assert_eq!(gens.0, [[1, 0]]);
+        let mut g = g;
+        *g.node_weight_mut(g.from_index(0)).unwrap() = 2;
+        let gens = g.try_into_autom_generators().unwrap();
+        assert!(gens.0.is_empty());
+    }
+
+    #[test]
+    fn triangle_generators() {
+        log_init();
+
+        let g = DiGraph::<u8, u8>::from_edges([(0, 1), (1, 2), (2, 0)]);
+        let gens = g.clone().try_into_autom_generators().unwrap();
+        assert_eq!(
+            generated_group(&gens.0, 3),
+            BTreeSet::from_iter([vec![0, 1, 2], vec![1, 2, 0], vec![2, 0, 1]])
+        );
+        let g = g.into_edge_type::<Undirected>();
+        let gens = g.clone().try_into_autom_generators().unwrap();
+        assert_eq!(
+            generated_group(&gens.0, 3),
+            BTreeSet::from_iter([
+                vec![0, 1, 2],
+                vec![0, 2, 1],
+                vec![1, 0, 2],
+                vec![1, 2, 0],
+                vec![2, 0, 1],
+                vec![2, 1, 0],
+            ])
+        );
+        let mut g = g;
+        {
+            use petgraph::visit::EdgeIndexable;
+            *g.edge_weight_mut(g.from_index(0)).unwrap() = 2;
+        }
+        debug!("{g:#?}");
+        let gens = g.clone().try_into_autom_generators().unwrap();
+        assert_eq!(gens.0, [[1, 0, 2]]);
+        {
+            use petgraph::visit::EdgeIndexable;
+            *g.edge_weight_mut(g.from_index(0)).unwrap() = 0;
+        }
+        {
+            use petgraph::visit::NodeIndexable;
+            *g.node_weight_mut(g.from_index(0)).unwrap() = 2;
+        }
+        let gens = g.try_into_autom_generators().unwrap();
+        assert_eq!(gens.0, [[0, 2, 1]]);
+    }
+
+    #[test]
+    fn star_generators() {
+        log_init();
+
+        // a star with n leaves has automorphism group S_n
+        let g = UnGraph::<u8, u8>::from_edges([(0, 1), (0, 2), (0, 3), (0, 4)]);
+        debug!("{g:#?}");
+        let group = g.clone().try_into_autom_group().unwrap();
+        assert_eq!(group.0.len(), 24);
+        let expected = BTreeSet::from_iter(group.0);
+        let dense = g.clone().try_into_autom_generators_nauty_dense().unwrap();
+        assert_eq!(generated_group(&dense.0, 5), expected);
+        let sparse = g.try_into_autom_generators_nauty_sparse().unwrap();
+        assert_eq!(generated_group(&sparse.0, 5), expected);
+
+        let g = UnGraph::<u8, u8>::from_edges([
+            (0, 1),
+            (0, 2),
+            (0, 3),
+            (0, 4),
+            (0, 5),
+            (0, 6),
+            (0, 7),
+            (0, 8),
+        ]);
+        debug!("{g:#?}");
+        let group = g.clone().try_into_autom_group().unwrap();
+        assert_eq!(group.0.len(), 40320);
+        let expected = BTreeSet::from_iter(group.0);
+        let dense = g.clone().try_into_autom_generators_nauty_dense().unwrap();
+        assert_eq!(generated_group(&dense.0, 9), expected);
+        let sparse = g.try_into_autom_generators_nauty_sparse().unwrap();
+        assert_eq!(generated_group(&sparse.0, 9), expected);
+    }
+
+    #[test]
+    fn weighted_ring_generators() {
+        log_init();
+
+        // alternating edge weights halve the ring's automorphism group, and
+        // make the nauty encoding introduce auxiliary vertices
+        let g = UnGraph::<u8, u8>::from_edges([
+            (0, 1, 0),
+            (1, 2, 1),
+            (2, 3, 0),
+            (3, 0, 1),
+        ]);
+        debug!("{g:#?}");
+        let group = g.clone().try_into_autom_group().unwrap();
+        assert_eq!(group.0.len(), 4);
+        let expected = BTreeSet::from_iter(group.0);
+        let dense = g.clone().try_into_autom_generators_nauty_dense().unwrap();
+        assert_eq!(generated_group(&dense.0, 4), expected);
+        let sparse = g.try_into_autom_generators_nauty_sparse().unwrap();
+        assert_eq!(generated_group(&sparse.0, 4), expected);
+    }
+
+    #[test]
+    fn weighted_path_generators() {
+        log_init();
+
+        // non-uniform node weights make the internal relabelling non-trivial
+        let mut g = UnGraph::<u8, u8>::from_edges([(0, 1), (1, 2)]);
+        {
+            use petgraph::visit::NodeIndexable;
+            *g.node_weight_mut(g.from_index(0)).unwrap() = 1;
+            *g.node_weight_mut(g.from_index(2)).unwrap() = 1;
+        }
+        debug!("{g:#?}");
+        let dense = g.clone().try_into_autom_generators_nauty_dense().unwrap();
+        assert_eq!(dense.0, [[2, 1, 0]]);
+        let sparse = g.try_into_autom_generators_nauty_sparse().unwrap();
+        assert_eq!(sparse.0, [[2, 1, 0]]);
+    }
+
+    #[test]
+    fn disconnected_generators() {
+        log_init();
+
+        // two disjoint 4-cycles have 128 automorphisms but few generators
+        let g = UnGraph::<u8, u8>::from_edges([
+            (0, 1),
+            (1, 2),
+            (2, 3),
+            (3, 0),
+            (4, 5),
+            (5, 6),
+            (6, 7),
+            (7, 4),
+        ]);
+        debug!("{g:#?}");
+        let group = g.clone().try_into_autom_group().unwrap();
+        assert_eq!(group.0.len(), 128);
+        let expected = BTreeSet::from_iter(group.0);
+        let dense = g.clone().try_into_autom_generators_nauty_dense().unwrap();
+        assert_eq!(generated_group(&dense.0, 8), expected);
+        let sparse = g.try_into_autom_generators_nauty_sparse().unwrap();
+        assert_eq!(generated_group(&sparse.0, 8), expected);
+    }
+
+    #[test]
+    fn random_autom_generators_nauty_sparse_undirected() {
+        log_init();
+
+        let graphs = GraphIter::<Undirected>::default();
+
+        for g in graphs.take(1000) {
+            let g_canon = CanonGraph::from(g.clone());
+            debug!("Initial graph: {g:#?}");
+            let gens =
+                g.clone().try_into_autom_generators_nauty_sparse().unwrap();
+            debug!("Generators: {gens:#?}");
+            for perm in gens.0 {
+                let g_perm = CanonGraph::from(apply_perm(g.clone(), perm));
+                assert_eq!(g_canon, g_perm);
+            }
+        }
+    }
+
+    #[test]
+    fn random_autom_generators_nauty_sparse_directed() {
+        log_init();
+
+        let graphs = GraphIter::<Directed>::default();
+
+        for g in graphs.take(700) {
+            let g_canon = CanonGraph::from(g.clone());
+            debug!("Initial graph: {g:#?}");
+            let gens =
+                g.clone().try_into_autom_generators_nauty_sparse().unwrap();
+            debug!("Generators: {gens:#?}");
+            for perm in gens.0 {
+                let g_perm = CanonGraph::from(apply_perm(g.clone(), perm));
+                assert_eq!(g_canon, g_perm);
+            }
+        }
+    }
+
+    #[test]
+    fn random_autom_generators_nauty_dense_undirected() {
+        log_init();
+
+        let graphs = GraphIter::<Undirected>::default();
+
+        for g in graphs.take(1000) {
+            let g_canon = CanonGraph::from(g.clone());
+            debug!("Initial graph: {g:#?}");
+            let gens =
+                g.clone().try_into_autom_generators_nauty_dense().unwrap();
+            debug!("Generators: {gens:#?}");
+            for perm in gens.0 {
+                let g_perm = CanonGraph::from(apply_perm(g.clone(), perm));
+                assert_eq!(g_canon, g_perm);
+            }
+        }
+    }
+
+    #[test]
+    fn random_autom_generators_nauty_dense_directed() {
+        log_init();
+
+        let graphs = GraphIter::<Directed>::default();
+
+        for g in graphs.take(700) {
+            let g_canon = CanonGraph::from(g.clone());
+            debug!("Initial graph: {g:#?}");
+            let gens =
+                g.clone().try_into_autom_generators_nauty_dense().unwrap();
+            debug!("Generators: {gens:#?}");
+            for perm in gens.0 {
+                let g_perm = CanonGraph::from(apply_perm(g.clone(), perm));
+                assert_eq!(g_canon, g_perm);
+            }
+        }
+    }
+
+    fn generated_group(gens: &[Vec<usize>], n: usize) -> BTreeSet<Vec<usize>> {
+        let id = Vec::from_iter(0..n);
+        let mut seen = BTreeSet::from([id.clone()]);
+        let mut todo = vec![id];
+        while let Some(p) = todo.pop() {
+            for g in gens {
+                let q = Vec::from_iter(p.iter().map(|&i| g[i]));
+                if seen.insert(q.clone()) {
+                    todo.push(q);
+                }
+            }
+        }
+        seen
     }
 }

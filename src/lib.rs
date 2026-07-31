@@ -59,7 +59,9 @@ mod nauty_graph;
 pub mod prelude;
 
 pub use canon::IntoCanon;
-pub use canon::{IntoCanonNautySparse, TryIntoCanonTraces};
+pub use canon::{
+    IntoCanonNautySparse, TryIntoCanonLabellingTraces, TryIntoCanonTraces,
+};
 pub use cmp::IsIdentical;
 
 #[cfg(test)]
